@@ -39,13 +39,32 @@ def _check_ollama_availability_and_model(model_name_to_check):
         return False
     return False
 
+def _get_available_ollama_models():
+    """Fetches the list of available models from the Ollama API."""
+    try:
+        req = urllib.request.Request(OLLAMA_API_TAGS_URL, method='GET')
+        with urllib.request.urlopen(req, timeout=5) as response:
+            if response.status == 200:
+                tags_data = json.loads(response.read().decode('utf-8'))
+                return [model_info.get("name") for model_info in tags_data.get("models", [])]
+            else:
+                return []
+    except Exception as e:
+        print(f"Could not fetch Ollama models: {e}")
+        return []
+
 try:
-    if _check_ollama_availability_and_model(OLLAMA_MODEL_NAME):
-        gemini_model = OLLAMA_MODEL_NAME
+    available_models = _get_available_ollama_models()
+    if available_models:
+        if OLLAMA_MODEL_NAME in available_models:
+            gemini_model = OLLAMA_MODEL_NAME
+        else:
+            gemini_model = available_models[0]
     else:
+        gemini_model = None
         messagebox.showerror("Ollama Configuration Error",
-                             f"Failed to connect to Ollama at '{OLLAMA_BASE_URL}' OR model '{OLLAMA_MODEL_NAME}' is not available locally.\n\n"
-                             f"Please ensure:\n1. Ollama is installed and running.\n2. The model is pulled (e.g., run 'ollama pull {OLLAMA_MODEL_NAME}' in your terminal).")
+                             f"Failed to connect to Ollama at '{OLLAMA_BASE_URL}' or no models are available.\n\n"
+                             f"Please ensure:\n1. Ollama is installed and running.\n2. You have pulled a model (e.g., 'ollama pull gemma:2b').")
 except Exception as e:
     messagebox.showerror("Startup Error", f"An unexpected error occurred during Ollama setup: {e}")
     gemini_model = None
@@ -83,6 +102,22 @@ class TranslatorApp:
         )
         self.font_size_spinbox.pack(side=tk.LEFT)
         self.font_size_var.trace_add("write", self._update_font_size_callback)
+
+        # --- Model Selection Dropdown ---
+        self.model_label = tk.Label(self.font_control_frame, text="Ollama Model:")
+        self.model_label.pack(side=tk.LEFT, padx=(10, 5))
+
+        self.model_var = tk.StringVar(master)
+        if gemini_model:
+            self.model_var.set(gemini_model)
+
+        if available_models:
+            self.model_dropdown = tk.OptionMenu(self.font_control_frame, self.model_var, *available_models)
+            self.model_dropdown.pack(side=tk.LEFT, padx=(0, 10))
+        else:
+            self.no_model_label = tk.Label(self.font_control_frame, text="No models found", fg="red")
+            self.no_model_label.pack(side=tk.LEFT, padx=(0, 10))
+
 
         self.input_label = tk.Label(master, text="Enter Text Here:")
         self.input_label.pack(pady=(5, 0))
@@ -258,13 +293,12 @@ class TranslatorApp:
         except tk.TclError: pass
         except Exception as e: print(f"Error updating font size: {e}")
 
-    def _detect_language(self, text):
-        global gemini_model
-        if not gemini_model: return "unknown"
+    def _detect_language(self, text, model_to_use):
+        if not model_to_use: return "unknown"
         if not text.strip(): return "unknown"
         try:
             prompt = f"Detect the primary language of the following text. Respond with only one of these: 'English', 'French', 'Italian', or 'Other'. Text: '{text}'"
-            response_text = self._generate_with_ollama(prompt, gemini_model)
+            response_text = self._generate_with_ollama(prompt, model_to_use)
             if response_text.startswith("Error:"):
                 print(f"Language detection error (Ollama): {response_text}")
                 return "unknown"
@@ -277,11 +311,10 @@ class TranslatorApp:
             print(f"Language detection system error: {e}")
             return "unknown"
 
-    def _get_translation(self, text, target_language, source_language, use_tu_form=False):
-        global gemini_model
-        if not gemini_model:
-            messagebox.showerror("Ollama Error", "Ollama is not configured or the model is not available.")
-            return "Error: Ollama not configured."
+    def _get_translation(self, text, target_language, source_language, model_to_use, use_tu_form=False):
+        if not model_to_use:
+            messagebox.showerror("Ollama Error", "No model selected.")
+            return "Error: No model selected."
         if not text.strip(): return "Please enter text to translate."
         # Modified: explicitly instruct the model to AVOID HTML headers and use plain text.
         formatting_instructions = "Important: Do not use HTML tags for formatting, including <h3>, <p>, or <strong>. Use plain text or Markdown-style (e.g. *, #) if necessary, but keep it simple. If the original text contains HTML tags, preserve them and replicate formatting exactly in translation. Do not translate tags."
@@ -295,7 +328,7 @@ class TranslatorApp:
             prompt = f"Translate the following {source_language} text to Italian. {formatting_instructions} Text: '{text}'"
         else: return "Invalid target language."
         try:
-            translated_text = self._generate_with_ollama(prompt, gemini_model)
+            translated_text = self._generate_with_ollama(prompt, model_to_use)
             if translated_text.startswith("Error:"):
                 messagebox.showerror("Ollama Translation Error", translated_text)
                 return f"Translation error (Ollama): {translated_text}"
@@ -304,9 +337,8 @@ class TranslatorApp:
             messagebox.showerror("Translation System Error", f"Unexpected error during translation: {e}")
             return f"System error during translation: {e}"
 
-    def _get_improved_text_and_comment(self, original_text, source_language, target_language, use_tu_form=False):
-        global gemini_model
-        if not gemini_model: return "Error: Ollama not configured for improvement.", ""
+    def _get_improved_text_and_comment(self, original_text, source_language, target_language, model_to_use, use_tu_form=False):
+        if not model_to_use: return "Error: No model selected.", ""
         if not original_text.strip(): return "No text to improve.", ""
         tu_instruction = " When translating to French, use 'tu' form (informal singular you) when applicable." if target_language == "French" and use_tu_form else ""
         prompt = (
@@ -320,7 +352,7 @@ class TranslatorApp:
             f"Original Text ({source_language}): '{original_text}'"
         )
         try:
-            raw_response_text = self._generate_with_ollama(prompt, gemini_model)
+            raw_response_text = self._generate_with_ollama(prompt, model_to_use)
             if raw_response_text.startswith("Error:"):
                 messagebox.showerror("Ollama Improvement Error", raw_response_text)
                 return f"Improvement error (Ollama): {raw_response_text}", ""
@@ -351,13 +383,12 @@ class TranslatorApp:
             return f"System error during improvement: {e}", ""
 
     # MODIFIED: Accepts conversation_history to build context prompt
-    def _get_chat_response_and_comment(self, chat_text, conversation_history):
+    def _get_chat_response_and_comment(self, chat_text, conversation_history, model_to_use):
         """
         Generates a chat response and a work comment using the Jessica persona,
         with full conversation history as context.
         """
-        global gemini_model
-        if not gemini_model: return "Error: Ollama not configured for chat.", ""
+        if not model_to_use: return "Error: No model selected.", ""
         if not chat_text.strip(): return "No text for chat.", ""
 
         # Combine history into a single string for the prompt context
@@ -380,7 +411,7 @@ class TranslatorApp:
         )
 
         try:
-            raw_response_text = self._generate_with_ollama(prompt, gemini_model)
+            raw_response_text = self._generate_with_ollama(prompt, model_to_use)
             if raw_response_text.startswith("Error:"):
                 return f"Error processing with local LLM: {raw_response_text}", ""
 
@@ -409,26 +440,25 @@ class TranslatorApp:
             messagebox.showwarning("No Input", "Please enter text for AI chat.")
             return
 
-        global gemini_model
-        if not gemini_model:
-            messagebox.showerror("Ollama Error", "Ollama is not configured. Cannot perform AI chat.")
+        if not self.model_var.get():
+            messagebox.showerror("Ollama Error", "No model selected. Cannot perform AI chat.")
             return
 
         self._set_ui_state(False)
         self._update_output_with_history(self.display_history + f"Human: {original_input_text}\nJessica: Thinking...")
 
-        thread = threading.Thread(target=self._perform_ai_chat_thread, args=(original_input_text,))
+        thread = threading.Thread(target=self._perform_ai_chat_thread, args=(original_input_text, self.model_var.get()))
         thread.daemon = True
         thread.start()
         self.master.after(100, self._check_queue)
 
-    def _perform_ai_chat_thread(self, original_input_text):
+    def _perform_ai_chat_thread(self, original_input_text, model_to_use):
         """Worker thread for AI chat to avoid blocking the UI."""
         try:
             current_turn_human_prefixed = f"Human: {original_input_text}"
             self.chat_history.append(current_turn_human_prefixed)
 
-            chat_response_flirty, jessica_comment = self._get_chat_response_and_comment(original_input_text, self.chat_history)
+            chat_response_flirty, jessica_comment = self._get_chat_response_and_comment(original_input_text, self.chat_history, model_to_use)
 
             if chat_response_flirty.startswith("Error"):
                 if self.chat_history: self.chat_history.pop()
@@ -452,11 +482,10 @@ class TranslatorApp:
             # Also handle unexpected errors in the thread
             self.result_queue.put(('error', f"An unexpected error occurred in the AI chat thread: {e}"))
 
-    def _call_local_llm_direct(self, prompt_text):
-        global gemini_model
-        if not gemini_model: return "Local LLM (Ollama) not available."
+    def _call_local_llm_direct(self, prompt_text, model_to_use):
+        if not model_to_use: return "Local LLM (Ollama) not available."
         if not prompt_text.strip(): return ""
-        result = self._generate_with_ollama(prompt_text, gemini_model)
+        result = self._generate_with_ollama(prompt_text, model_to_use)
         if result.startswith("Error:"):
             print(f"Direct Ollama call error for prompt '{prompt_text[:50]}...': {result}")
             return f"Error processing with local LLM: {result}"
@@ -480,7 +509,7 @@ class TranslatorApp:
         # Run the blocking operations in a separate thread
         thread = threading.Thread(
             target=self._perform_translation_thread,
-            args=(original_input_text, target_lang, default_source_lang)
+            args=(original_input_text, target_lang, default_source_lang, self.model_var.get())
         )
         thread.daemon = True
         thread.start()
@@ -488,9 +517,8 @@ class TranslatorApp:
         # Start checking the queue for the result
         self.master.after(100, self._check_queue)
 
-    def _perform_translation_thread(self, original_input_text, target_lang, default_source_lang):
+    def _perform_translation_thread(self, original_input_text, target_lang, default_source_lang, model_to_use):
         """Worker thread for translation to avoid blocking the UI."""
-        global gemini_model
         try:
             # --- AI Markup Processing (<gemini> or <G> tags) ---
             processed_input_text = original_input_text
@@ -498,7 +526,7 @@ class TranslatorApp:
             ai_pattern = re.compile(r'<(gemini|G)>(.*?)</\1>', re.DOTALL | re.IGNORECASE)
             matches = list(ai_pattern.finditer(original_input_text))
 
-            if matches and not gemini_model:
+            if matches and not model_to_use:
                 self.result_queue.put(('error', "Ollama not configured. Cannot process <gemini>/<G> tags."))
                 return
 
@@ -506,7 +534,7 @@ class TranslatorApp:
                 original_tag_full = match.group(0)
                 content_within_tag = match.group(2).strip()
                 if content_within_tag:
-                    ai_result = self._call_local_llm_direct(content_within_tag)
+                    ai_result = self._call_local_llm_direct(content_within_tag, model_to_use)
                     if "Error processing with local LLM:" in ai_result:
                         self.result_queue.put(('error', ai_result))
                         return
@@ -517,15 +545,15 @@ class TranslatorApp:
                 processed_input_text = processed_input_text.replace(original_tag, replacement_text)
             # --- End of AI Markup Processing ---
 
-            actual_source_lang = self._detect_language(processed_input_text)
+            actual_source_lang = self._detect_language(processed_input_text, model_to_use)
             source_lang_to_use = actual_source_lang if actual_source_lang != "unknown" else default_source_lang
             use_tu = (target_lang == "French")
-            translated_text = self._get_translation(processed_input_text, target_lang, source_lang_to_use, use_tu_form=use_tu)
+            translated_text = self._get_translation(processed_input_text, target_lang, source_lang_to_use, model_to_use, use_tu_form=use_tu)
             if translated_text.startswith("Translation error (Ollama):") or translated_text.startswith("System error"):
                 self.result_queue.put(('error', translated_text))
                 return
 
-            comment, improved_translated_text = self._get_improved_text_and_comment(processed_input_text, source_lang_to_use, target_lang, use_tu_form=use_tu)
+            comment, improved_translated_text = self._get_improved_text_and_comment(processed_input_text, source_lang_to_use, target_lang, model_to_use, use_tu_form=use_tu)
             if improved_translated_text.startswith("Improvement error (Ollama):") or improved_translated_text.startswith("System error"):
                 self.result_queue.put(('error', improved_translated_text))
                 return
