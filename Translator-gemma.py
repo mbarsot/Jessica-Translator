@@ -4,6 +4,8 @@ import urllib.request
 import urllib.error
 import json
 import re
+import threading
+import queue
 
 #OLLAMA_BASE_URL = "http://localhost:11434"
 OLLAMA_BASE_URL = "http://10.3.81.142:11434"
@@ -52,6 +54,7 @@ except Exception as e:
 class TranslatorApp:
     def __init__(self, master):
         self.master = master
+        self.result_queue = queue.Queue()
         master.title("French Translator (Tu Form) - Using Local Ollama")
         master.geometry("700x850")
         master.resizable(True, True)
@@ -401,12 +404,7 @@ class TranslatorApp:
 
     # MODIFIED: Implements chat memory and cumulative output
     def perform_ai_chat(self):
-        """
-        Handles direct interaction with the AI (Ollama), maintaining conversation memory
-        and providing cumulative, prefixed output.
-        """
         original_input_text = self.input_text_area.get("1.0", tk.END).strip()
-
         if not original_input_text:
             messagebox.showwarning("No Input", "Please enter text for AI chat.")
             return
@@ -416,57 +414,43 @@ class TranslatorApp:
             messagebox.showerror("Ollama Error", "Ollama is not configured. Cannot perform AI chat.")
             return
 
-        # Change 'Clear Input' button color to red to indicate waiting
-        self.clear_input_button.config(bg="red", fg="white")
-        self.master.update_idletasks()
+        self._set_ui_state(False)
+        self._update_output_with_history(self.display_history + f"Human: {original_input_text}\nJessica: Thinking...")
 
-        # 1. Prepare human input
-        current_turn_human_prefixed = f"Human: {original_input_text}"
+        thread = threading.Thread(target=self._perform_ai_chat_thread, args=(original_input_text,))
+        thread.daemon = True
+        thread.start()
+        self.master.after(100, self._check_queue)
 
-        # 2. Add Human input to the model's context history
-        # Note: We append the human input before calling the model to give the LLM the full context.
-        self.chat_history.append(current_turn_human_prefixed)
-
+    def _perform_ai_chat_thread(self, original_input_text):
+        """Worker thread for AI chat to avoid blocking the UI."""
         try:
-            # 3. Call LLM with full context
+            current_turn_human_prefixed = f"Human: {original_input_text}"
+            self.chat_history.append(current_turn_human_prefixed)
+
             chat_response_flirty, jessica_comment = self._get_chat_response_and_comment(original_input_text, self.chat_history)
 
-            # 4. Handle LLM response
             if chat_response_flirty.startswith("Error"):
-                # On error, remove the last human entry to avoid confusing context for next turn
                 if self.chat_history: self.chat_history.pop()
                 jessica_reply_for_display = f"Jessica: Error: {chat_response_flirty}\n"
-                jessica_reply_for_history = f"Jessica: Error in response generation."
+                # No history update for Jessica on error
             else:
-                # The LLM's full chat reply (flirty + work comment) for the display
                 jessica_reply_for_display = (
                     f"Jessica: {chat_response_flirty}\n"
                     f"**Jessica's Work Comment (Work Context):** {jessica_comment}"
                 )
-
-                # For the model's *internal* chat history, keep it simple (just the flirty response)
-                # It's crucial this is prefixed correctly for the model's next turn.
                 jessica_reply_for_history = f"Jessica: {chat_response_flirty}"
-
-                # Add Jessica's simple response to the model's context history
                 self.chat_history.append(jessica_reply_for_history)
 
-            # 5. Update Display History
             self.display_history += f"{current_turn_human_prefixed}\n"
             self.display_history += f"{jessica_reply_for_display}\n\n"
 
-            # 6. Update the output area with the new cumulative history
-            self._update_output_with_history(self.display_history)
+            # Put the final display history into the queue
+            self.result_queue.put(('chat', self.display_history))
 
-            # 7. Clear the input text area for the next prompt
-            self.input_text_area.delete("1.0", tk.END)
-
-
-        finally:
-            # Revert 'Clear Input' button color
-            self.clear_input_button.config(bg=self.clear_input_button_original_bg,
-                                           fg=self.clear_input_button_original_fg)
-            self.master.update_idletasks()
+        except Exception as e:
+            # Also handle unexpected errors in the thread
+            self.result_queue.put(('error', f"An unexpected error occurred in the AI chat thread: {e}"))
 
     def _call_local_llm_direct(self, prompt_text):
         global gemini_model
@@ -481,65 +465,80 @@ class TranslatorApp:
 
     # MODIFIED: Ensure perform_translation clears the chat history before writing translation output
     def perform_translation(self, target_lang, default_source_lang):
-        global gemini_model
         original_input_text = self.input_text_area.get("1.0", tk.END).strip()
         if not original_input_text:
             messagebox.showwarning("No Input", "Please enter text before translating.")
-            self._update_output("")
             return
 
-        # --- Change button color to indicate processing ---
-        self.clear_input_button.config(bg="red", fg="white") # Use a distinct "waiting" color
-        self.master.update_idletasks() # Ensure UI update immediately
+        self._set_ui_state(False)
 
-        # NEW: Clear chat history and display history when switching to translation mode
+        # Clear chat history for translation mode
         self.chat_history = []
         self.display_history = ""
+        self._update_output("Translating, please wait...")
 
+        # Run the blocking operations in a separate thread
+        thread = threading.Thread(
+            target=self._perform_translation_thread,
+            args=(original_input_text, target_lang, default_source_lang)
+        )
+        thread.daemon = True
+        thread.start()
+
+        # Start checking the queue for the result
+        self.master.after(100, self._check_queue)
+
+    def _perform_translation_thread(self, original_input_text, target_lang, default_source_lang):
+        """Worker thread for translation to avoid blocking the UI."""
+        global gemini_model
         try:
             # --- AI Markup Processing (<gemini> or <G> tags) ---
             processed_input_text = original_input_text
             ai_replacements = {}
-            # Pattern to find either <gemini>...</gemini> or <G>...</G> (case-insensitive)
             ai_pattern = re.compile(r'<(gemini|G)>(.*?)</\1>', re.DOTALL | re.IGNORECASE)
             matches = list(ai_pattern.finditer(original_input_text))
 
             if matches and not gemini_model:
-                messagebox.showerror("Ollama Error", "Ollama not configured. Cannot process <gemini>/<G> tags.")
-                self._update_output("Error: Ollama not configured for <gemini>/<G> tags.")
-                return # Return early, finally block will still execute
+                self.result_queue.put(('error', "Ollama not configured. Cannot process <gemini>/<G> tags."))
+                return
 
             for match in matches:
                 original_tag_full = match.group(0)
-                content_within_tag = match.group(2).strip() # Group 2 is the content inside the tag
+                content_within_tag = match.group(2).strip()
                 if content_within_tag:
                     ai_result = self._call_local_llm_direct(content_within_tag)
+                    if "Error processing with local LLM:" in ai_result:
+                        self.result_queue.put(('error', ai_result))
+                        return
                     ai_replacements[original_tag_full] = ai_result
-                else: ai_replacements[original_tag_full] = ""
+                else:
+                    ai_replacements[original_tag_full] = ""
             for original_tag, replacement_text in ai_replacements.items():
                 processed_input_text = processed_input_text.replace(original_tag, replacement_text)
             # --- End of AI Markup Processing ---
 
-            actual_source_lang = self._detect_language(processed_input_text) # Use processed_input_text
+            actual_source_lang = self._detect_language(processed_input_text)
             source_lang_to_use = actual_source_lang if actual_source_lang != "unknown" else default_source_lang
             use_tu = (target_lang == "French")
             translated_text = self._get_translation(processed_input_text, target_lang, source_lang_to_use, use_tu_form=use_tu)
-            comment, improved_translated_text = self._get_improved_text_and_comment(processed_input_text, source_lang_to_use, target_lang, use_tu_form=use_tu)
+            if translated_text.startswith("Translation error (Ollama):") or translated_text.startswith("System error"):
+                self.result_queue.put(('error', translated_text))
+                return
 
-            # The improved_translated_text now contains the Tu form, Flirty comment, and Vous form (Fix 1).
+            comment, improved_translated_text = self._get_improved_text_and_comment(processed_input_text, source_lang_to_use, target_lang, use_tu_form=use_tu)
+            if improved_translated_text.startswith("Improvement error (Ollama):") or improved_translated_text.startswith("System error"):
+                self.result_queue.put(('error', improved_translated_text))
+                return
+
             combined_output_content = (
                 f"Original Translation:\n{translated_text}\n\n"
                 f"----------------------------------------------------\n\n"
                 f"Improved Version:\nComment: {comment}\n\n"
                 f"Improved Translation (Tu/Flirty/Vous Combined):\n{improved_translated_text}"
             )
-            # Use the original _update_output which strips HTML tags
-            self._update_output(combined_output_content)
-        finally:
-            # --- Revert button color ---
-            self.clear_input_button.config(bg=self.clear_input_button_original_bg,
-                                           fg=self.clear_input_button_original_fg)
-            self.master.update_idletasks() # Ensure UI update
+            self.result_queue.put(('translation', combined_output_content))
+        except Exception as e:
+            self.result_queue.put(('error', f"An unexpected error occurred in the translation thread: {e}"))
 
 
     # MODIFIED: Clear also the chat history
@@ -599,6 +598,46 @@ class TranslatorApp:
             self.master.clipboard_append(text_to_copy)
             messagebox.showinfo("Copied!", "Improved translated text (including Vous form and comment) copied to clipboard!")
         else: messagebox.showwarning("Empty", "No improved text to copy!")
+
+    def _check_queue(self):
+        """Check the queue for results from the worker threads."""
+        try:
+            while not self.result_queue.empty():
+                result_type, data = self.result_queue.get_nowait()
+                if result_type == 'translation':
+                    self._update_output(data)
+                elif result_type == 'chat':
+                    self._update_output_with_history(data)
+                    self.input_text_area.delete("1.0", tk.END)
+                elif result_type == 'error':
+                    self._update_output(f"ERROR:\n{data}")
+                    messagebox.showerror("Processing Error", data)
+
+                # Re-enable UI now that this task is done
+                self._set_ui_state(True)
+        except queue.Empty:
+            # If the queue is empty, it might mean the task is still running.
+            # We'll check again later.
+            is_still_busy = any(t.is_alive() for t in threading.enumerate() if t.daemon)
+            if not is_still_busy:
+                self._set_ui_state(True)
+            else:
+                self.master.after(100, self._check_queue) # Continue checking
+
+    def _set_ui_state(self, enabled):
+        """Enable or disable the main action buttons."""
+        state = tk.NORMAL if enabled else tk.DISABLED
+        self.translate_to_french_button.config(state=state)
+        self.translate_to_english_button.config(state=state)
+        self.translate_to_italian_button.config(state=state)
+        self.ai_chat_button.config(state=state)
+
+        if enabled:
+            self.clear_input_button.config(bg=self.clear_input_button_original_bg,
+                                           fg=self.clear_input_button_original_fg)
+        else:
+            self.clear_input_button.config(bg="red", fg="white")
+        self.master.update_idletasks()
 
 if __name__ == "__main__":
     root = tk.Tk()
